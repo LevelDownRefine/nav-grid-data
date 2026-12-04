@@ -66,8 +66,8 @@
     },
     {
       "path": "map02_4.grid.npz",
-      "size": 24203,
-      "sha256": "c8dede5be0c17bc6ea87ada2bc91ed391b74c9ea5ce416105b5d4ad578432f7c",
+      "size": 24293,
+      "sha256": "14e22f6df5caedb886a5d6ea1892022e21ac99e86aa87051a04fccbdb6a78d5e",
       "role": "grid"
     },
     {

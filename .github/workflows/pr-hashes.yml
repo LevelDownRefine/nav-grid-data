@@ -1,0 +1,150 @@
+name: PR Hash Check
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          lfs: true
+      - id: check
+        run: |
+          cat > check_hashes.py <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          TEXT_FILES = (
+              "dataset.json",
+              "levels.json",
+              "links.json",
+              "localization/manifest.json",
+              "localization/prepared/manifest.json",
+              "prepared-package.json",
+          )
+
+          root = Path("navigation")
+
+
+          def digest(path):
+              value = hashlib.sha256()
+              with path.open("rb") as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                      value.update(chunk)
+              return value.hexdigest()
+
+
+          problems = []
+
+
+          def check(label, path, recorded_size, recorded_hash):
+              try:
+                  actual_size = path.stat().st_size
+              except OSError:
+                  problems.append(f"{label}: {path.as_posix()}")
+                  problems.append(f"  记录: size={recorded_size} sha256={recorded_hash}")
+                  problems.append("  实际: 文件不存在（或未检出 LFS 实体）")
+                  return
+              actual_hash = digest(path)
+              if actual_size != recorded_size or actual_hash != recorded_hash:
+                  problems.append(f"{label}: {path.as_posix()}")
+                  problems.append(f"  记录: size={recorded_size} sha256={recorded_hash}")
+                  problems.append(f"  实际: size={actual_size} sha256={actual_hash}")
+
+
+          for name in TEXT_FILES:
+              if b"\r\n" in (root / name).read_bytes():
+                  problems.append(f"换行符: {name} 含 CRLF，请用 LF 重新保存后提交")
+
+          dataset_path = root / "dataset.json"
+          dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
+          for entry in dataset["navigation_files"]:
+              check("navigation_files", root / entry["path"], entry["size"], entry["sha256"])
+          manifest = dataset["localization_manifest"]
+          check("localization_manifest", root / manifest["path"], manifest["size"], manifest["sha256"])
+
+          package = json.loads((root / "prepared-package.json").read_text(encoding="utf-8"))
+          package_files = {
+              "dataset_sha256": dataset_path,
+              "localization_manifest_sha256": root / "localization" / "manifest.json",
+              "prepared_manifest_sha256": root / "localization" / "prepared" / "manifest.json",
+          }
+          for key, path in package_files.items():
+              actual = digest(path)
+              if package[key] != actual:
+                  problems.append(f"prepared-package: {key}")
+                  problems.append(f"  记录: {package[key]}")
+                  problems.append(f"  实际: {actual}")
+
+          if problems:
+              print("\n".join(problems))
+              sys.exit(1)
+          print("全部哈希校验通过。")
+          PY
+          if python3 check_hashes.py > report.txt 2>&1; then
+            echo "result=ok" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=fail" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Request changes with report
+        if: steps.check.outputs.result == 'fail'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          {
+            echo "<!-- nav-grid-hash-check -->"
+            echo "## 导航数据哈希校验未通过"
+            echo
+            echo "以下条目的 size/sha256 与实际文件不一致（或换行符不是 LF），请改成「实际」列的值后重新提交："
+            echo
+            echo '```'
+            cat report.txt
+            echo '```'
+          } > body.md
+          comment_id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and contains(.body, "<!-- nav-grid-hash-check -->")) | .id' \
+            | head -1)
+          if [ -n "$comment_id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments/$comment_id" -f body=@body.md >/dev/null
+          else
+            gh pr comment "$NUMBER" --body-file body.md
+          fi
+          gh pr review "$NUMBER" --request-changes --body "哈希校验未通过，详见上方评论。修复后会自动复核。" >/dev/null
+      - name: Approve after fix
+        if: steps.check.outputs.result == 'ok'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          state=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]") | .state] | last // ""')
+          if [ "$state" = "CHANGES_REQUESTED" ]; then
+            gh pr review "$NUMBER" --approve --body "哈希校验已通过，解除拒绝合并。" >/dev/null
+          fi
+          {
+            echo "<!-- nav-grid-hash-check -->"
+            echo "## 导航数据哈希校验通过"
+            echo
+            echo "所有 size/sha256 与实际文件一致，换行符为 LF。"
+          } > body.md
+          comment_id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and contains(.body, "<!-- nav-grid-hash-check -->")) | .id' \
+            | head -1)
+          if [ -n "$comment_id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments/$comment_id" -f body=@body.md >/dev/null
+          fi
+      - name: Fail on mismatch
+        if: steps.check.outputs.result == 'fail'
+        run: |
+          cat report.txt
+          exit 1
